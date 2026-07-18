@@ -9,7 +9,7 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/haids3/ha-bnd-garage/issues",
   "requirements": [
-    "bnd-garage-client @ git+https://github.com/haids3/bnd-garage-client.git@5bee0bfcb5c4cfeec98c79780b56abfed49b19aa"
+    "bnd-garage-client @ git+https://github.com/haids3/bnd-garage-client.git@03cc9acaaa2e23a99660a59b574dad8d87ea3d0f"
   ],
   "version": "0.1.0"
 }

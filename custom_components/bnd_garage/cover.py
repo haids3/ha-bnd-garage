@@ -28,7 +28,9 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .coordinator import BndGarageConfigEntry
 from .entity import BndGarageEntity
 
-PARALLEL_UPDATES = 1
+# Not limited, so that a stop never queues behind the command it is meant to
+# stop, which can take seconds. The client sends one request at a time anyway.
+PARALLEL_UPDATES = 0
 
 
 def _round_to_percent_step(target: int) -> int:

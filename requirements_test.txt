@@ -1,3 +1,4 @@
-bnd-garage-client @ git+https://github.com/haids3/bnd-garage-client.git@9c13806
+bnd-garage-client @ git+https://github.com/haids3/bnd-garage-client.git@0560c25
 pytest-homeassistant-custom-component==0.13.344
+habluetooth==7.1.2
 ruff

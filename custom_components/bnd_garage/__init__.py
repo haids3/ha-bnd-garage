@@ -1,6 +1,7 @@
 """The B&D Garage integration."""
 
 from datetime import datetime, timedelta
+import logging
 
 from bnd_garage_client import Credentials, HubClient
 from bnd_garage_client.errors import AuthenticationError, HubUnreachableError
@@ -21,6 +22,8 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import BndGarageConfigEntry, BndGarageDataUpdateCoordinator
+
+_LOGGER = logging.getLogger(__name__)
 
 _OLD_CONF_ACTION_DEVICE_ID = "action_device_id"
 """The single-device config entry key this integration used before multiple
@@ -57,28 +60,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: BndGarageConfigEntry) ->
 
     try:
         await client.connect()
+        await _async_update_title_from_hub_info(hass, entry, client)
+        coordinators = [
+            BndGarageDataUpdateCoordinator(hass, entry, client, device_id)
+            for device_id in await _async_devices_on_hub(client, credentials.devices)
+        ]
+        for coordinator in coordinators:
+            await coordinator.async_config_entry_first_refresh()
+
+        entry.runtime_data = coordinators
+        await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
     except AuthenticationError as err:
         await client.close()
         raise ConfigEntryAuthFailed from err
     except HubUnreachableError as err:
         await client.close()
         raise ConfigEntryNotReady from err
-
-    await _async_update_title_from_hub_info(hass, entry, client)
-
-    coordinators = [
-        BndGarageDataUpdateCoordinator(hass, entry, client, device_id)
-        for device_id in credentials.devices
-    ]
-    for coordinator in coordinators:
-        await coordinator.async_config_entry_first_refresh()
-
-    entry.runtime_data = coordinators
-
-    await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
+    except BaseException:
+        # Home Assistant retries a failed setup with a new client, so this one
+        # would otherwise keep its connection to the hub open for good.
+        await client.close()
+        raise
 
     async def _check_for_new_devices(_now: datetime) -> None:
-        """Reload the entry if the hub now reports a device we don't have.
+        """Reload the entry if the hub now reports a door that isn't set up.
 
         Devices are only ever added here, never removed - if the hub stops
         reporting one, its entities simply go unavailable rather than being
@@ -88,11 +93,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: BndGarageConfigEntry) ->
             current_ids = await client.get_device_ids()
         except (AuthenticationError, HubUnreachableError):
             return
-        known_ids = set(entry.data[CONF_DEVICE_IDS])
-        if not set(current_ids) - known_ids:
+        if not set(current_ids) - {door.device_id for door in coordinators}:
             return
+        known_ids = entry.data[CONF_DEVICE_IDS]
+        new_ids = [device_id for device_id in current_ids if device_id not in known_ids]
         hass.config_entries.async_update_entry(
-            entry, data={**entry.data, CONF_DEVICE_IDS: list(current_ids)}
+            entry, data={**entry.data, CONF_DEVICE_IDS: [*known_ids, *new_ids]}
         )
         await hass.config_entries.async_reload(entry.entry_id)
 
@@ -103,6 +109,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: BndGarageConfigEntry) ->
     )
 
     return True
+
+
+async def _async_devices_on_hub(
+    client: HubClient, known_ids: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Leave out a door the hub no longer has, so it can't hold up the others.
+
+    Only when the hub still lists at least one door we know: a list with none of
+    them says more about the reply than about the doors.
+    """
+    if len(known_ids) < 2:
+        return known_ids
+    try:
+        current_ids = await client.get_device_ids()
+    except (AuthenticationError, HubUnreachableError):
+        return known_ids
+    present = tuple(device_id for device_id in known_ids if device_id in current_ids)
+    if not present or present == known_ids:
+        return known_ids
+    _LOGGER.warning(
+        "The hub no longer reports %d of its %d known doors, leaving them out",
+        len(known_ids) - len(present),
+        len(known_ids),
+    )
+    return present
 
 
 async def _async_update_title_from_hub_info(

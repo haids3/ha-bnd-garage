@@ -386,3 +386,66 @@ async def test_remove_config_entry_device_refuses_active_device(
 
     assert await hass.config_entries.async_unload(mock_config_entry.entry_id)
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("error", [HubUnreachableError("boom"), RuntimeError("boom")])
+async def test_failed_setup_closes_the_connection(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    error: Exception,
+) -> None:
+    """Test each retried setup doesn't leave another connection open."""
+    mock_client.get_status.side_effect = error
+    await setup_integration(hass, mock_config_entry, [])
+
+    assert mock_config_entry.state is ConfigEntryState.SETUP_RETRY
+    mock_client.close.assert_awaited_once()
+
+
+async def test_new_device_does_not_push_out_a_missing_one(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """Test a door the hub leaves out for once isn't forgotten."""
+    with patch("custom_components.bnd_garage._PLATFORMS", []):
+        mock_config_entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        mock_client.get_device_ids.return_value = ("device-b",)
+        async_fire_time_changed(hass, dt_util.utcnow() + _DEVICE_DISCOVERY_INTERVAL)
+        await hass.async_block_till_done()
+
+    assert mock_config_entry.data[CONF_DEVICE_IDS] == [TEST_DEVICE_ID, "device-b"]
+
+
+async def test_removed_door_does_not_hold_up_the_others(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """Test a door gone from the hub is left out, and comes back when it does."""
+
+    async def _get_status(device_id: str) -> HubStatus:
+        if device_id not in mock_client.get_device_ids.return_value:
+            raise HubUnreachableError("hub returned no status for this device")
+        return HubStatus(state=DoorState.CLOSED, position=0, rate=0)
+
+    mock_client.get_status.side_effect = _get_status
+    mock_client.get_device_ids.return_value = (TEST_DEVICE_ID,)
+    with patch("custom_components.bnd_garage._PLATFORMS", []):
+        mock_config_entry.add_to_hass(hass)
+        hass.config_entries.async_update_entry(
+            mock_config_entry,
+            data={
+                **mock_config_entry.data,
+                CONF_DEVICE_IDS: [TEST_DEVICE_ID, "device-b"],
+            },
+        )
+        assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+        assert [c.device_id for c in mock_config_entry.runtime_data] == [TEST_DEVICE_ID]
+
+        mock_client.get_device_ids.return_value = (TEST_DEVICE_ID, "device-b")
+        async_fire_time_changed(hass, dt_util.utcnow() + _DEVICE_DISCOVERY_INTERVAL)
+        await hass.async_block_till_done()
+        assert len(mock_config_entry.runtime_data) == 2

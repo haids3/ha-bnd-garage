@@ -1,5 +1,6 @@
 """Test the B&D Garage cover entity."""
 
+import asyncio
 from unittest.mock import AsyncMock
 
 from bnd_garage_client.errors import (
@@ -11,7 +12,12 @@ from bnd_garage_client.models import DoorState, HubStatus
 import pytest
 
 from homeassistant.components.cover import ATTR_POSITION, CoverEntityFeature
-from homeassistant.const import ATTR_ENTITY_ID, Platform
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    SERVICE_OPEN_COVER,
+    SERVICE_STOP_COVER,
+    Platform,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
@@ -235,3 +241,40 @@ async def test_set_position_rounds_to_nearest_step(
     mock_client.set_open_percent.assert_awaited_once_with(
         TEST_DEVICE_ID, expected_percent
     )
+
+
+async def test_stop_does_not_wait_for_the_running_command(
+    hass: HomeAssistant, mock_client: AsyncMock
+) -> None:
+    """Test a stop reaches the hub while the open command is still being handled."""
+    opening = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def _slow_open(_device_id: str) -> None:
+        opening.set()
+        await finish.wait()
+
+    mock_client.open_door.side_effect = _slow_open
+    running = hass.async_create_task(
+        hass.services.async_call(
+            Platform.COVER,
+            SERVICE_OPEN_COVER,
+            {ATTR_ENTITY_ID: ENTITY_ID},
+            blocking=True,
+        )
+    )
+    await opening.wait()
+
+    try:
+        async with asyncio.timeout(1):
+            await hass.services.async_call(
+                Platform.COVER,
+                SERVICE_STOP_COVER,
+                {ATTR_ENTITY_ID: ENTITY_ID},
+                blocking=True,
+            )
+    finally:
+        finish.set()
+        await running
+
+    mock_client.stop_door.assert_awaited_once_with(TEST_DEVICE_ID)

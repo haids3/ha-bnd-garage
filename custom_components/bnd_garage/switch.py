@@ -2,16 +2,9 @@
 
 from typing import Any, override
 
-from bnd_garage_client.errors import (
-    AuthenticationError,
-    HubCommandError,
-    HubUnreachableError,
-)
-
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import BndGarageConfigEntry, BndGarageDataUpdateCoordinator
@@ -69,14 +62,11 @@ class BndGarageRemoteControlLockoutSwitch(BndGarageEntity, SwitchEntity):
         await self._async_set_state(enabled=False)
 
     async def _async_set_state(self, *, enabled: bool) -> None:
-        lockout = self.coordinator.data.remote_control_lockout
-        if lockout is None or lockout.is_on == enabled:
-            return
-        try:
-            await self.coordinator.set_remote_control_lockout(enabled)
-        except (HubCommandError, AuthenticationError, HubUnreachableError) as err:
-            raise HomeAssistantError(str(err)) from err
-        await self.coordinator.async_request_refresh()
+        await self._async_set_toggle(
+            lambda status: status.remote_control_lockout,
+            enabled,
+            lambda _: self.coordinator.set_remote_control_lockout(enabled),
+        )
 
 
 class BndGaragePhoneLockoutSwitch(BndGarageEntity, SwitchEntity):
@@ -114,14 +104,11 @@ class BndGaragePhoneLockoutSwitch(BndGarageEntity, SwitchEntity):
         await self._async_set_state(enabled=False)
 
     async def _async_set_state(self, *, enabled: bool) -> None:
-        lockout = self.coordinator.data.phone_lockout
-        if lockout is None or lockout.is_on == enabled:
-            return
-        try:
-            await self.coordinator.set_phone_lockout(enabled)
-        except (HubCommandError, AuthenticationError, HubUnreachableError) as err:
-            raise HomeAssistantError(str(err)) from err
-        await self.coordinator.async_request_refresh()
+        await self._async_set_toggle(
+            lambda status: status.phone_lockout,
+            enabled,
+            lambda _: self.coordinator.set_phone_lockout(enabled),
+        )
 
 
 class BndGarageAuxiliarySwitch(BndGarageEntity, SwitchEntity):
@@ -160,11 +147,8 @@ class BndGarageAuxiliarySwitch(BndGarageEntity, SwitchEntity):
         await self._async_set_state(want_on=False)
 
     async def _async_set_state(self, *, want_on: bool) -> None:
-        auxiliary = self.coordinator.data.auxiliary
-        if auxiliary is None or auxiliary.is_on == want_on:
-            return
-        try:
-            await self.coordinator.send_command(auxiliary.command)
-        except (HubCommandError, AuthenticationError, HubUnreachableError) as err:
-            raise HomeAssistantError(str(err)) from err
-        await self.coordinator.async_request_refresh()
+        await self._async_set_toggle(
+            lambda status: status.auxiliary,
+            want_on,
+            lambda auxiliary: self.coordinator.send_command(auxiliary.command),
+        )

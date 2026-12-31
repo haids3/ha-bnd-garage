@@ -143,3 +143,68 @@ async def test_turn_on_error_surfaces_as_home_assistant_error(
         await hass.services.async_call(
             "light", "turn_on", {ATTR_ENTITY_ID: ENTITY_ID}, blocking=True
         )
+
+
+@pytest.mark.parametrize(
+    ("polled", "actual", "service", "command"),
+    [
+        pytest.param(False, True, "turn_off", 17, id="off"),
+        pytest.param(True, False, "turn_on", 16, id="on"),
+    ],
+)
+async def test_light_that_changed_since_the_last_poll_is_still_switched(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    polled: bool,
+    actual: bool,
+    service: str,
+    command: int,
+) -> None:
+    """Test a request isn't dropped because of what the light was at the last poll."""
+
+    def _status(is_on: bool) -> HubStatus:
+        light = ToggleState(command=17 if is_on else 16, is_on=is_on)
+        return HubStatus(state=DoorState.CLOSED, position=0, rate=0, light=light)
+
+    mock_client.get_status.return_value = _status(polled)
+    await setup_integration(hass, mock_config_entry, [Platform.LIGHT])
+
+    mock_client.get_status.return_value = _status(actual)
+    await hass.services.async_call(
+        "light", service, {ATTR_ENTITY_ID: ENTITY_ID}, blocking=True
+    )
+    mock_client.send_command.assert_awaited_once_with(TEST_DEVICE_ID, command)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({"side_effect": HubUnreachableError("boom")}, id="no-answer"),
+        pytest.param(
+            {"return_value": HubStatus(state=DoorState.CLOSED, position=0, rate=0)},
+            id="light-gone",
+        ),
+    ],
+)
+async def test_light_request_that_cannot_be_carried_out_is_an_error(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    answer: dict[str, object],
+) -> None:
+    """Test a request that did nothing doesn't look like it worked."""
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.CLOSED,
+        position=0,
+        rate=0,
+        light=ToggleState(command=17, is_on=True),
+    )
+    await setup_integration(hass, mock_config_entry, [Platform.LIGHT])
+
+    mock_client.get_status.configure_mock(**answer)
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(
+            "light", "turn_on", {ATTR_ENTITY_ID: ENTITY_ID}, blocking=True
+        )
+    mock_client.send_command.assert_not_awaited()

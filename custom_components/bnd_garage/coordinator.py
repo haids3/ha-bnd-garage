@@ -6,7 +6,7 @@ import logging
 import time
 from typing import override
 
-from bnd_garage_client import DoorState, HubClient, HubStatus
+from bnd_garage_client import ActivityLogEntry, DoorState, HubClient, HubStatus
 from bnd_garage_client.errors import AuthenticationError, HubUnreachableError
 
 from homeassistant.config_entries import ConfigEntry
@@ -22,6 +22,23 @@ _LOGGER = logging.getLogger(__name__)
 
 UPDATE_INTERVAL = timedelta(seconds=10)
 MOVING_UPDATE_INTERVAL = timedelta(seconds=2)
+
+MAX_AUTH_FAILURES = 3
+"""Rejected polls in a row before asking the user to pair again.
+
+Asking stops the polling for good, and pairing again takes a new activation
+code from the vendor app - too much to demand over a hub that turns one poll
+away, e.g. while it is starting up.
+"""
+
+MAX_TRAVEL_TIME = 60.0
+"""Seconds beyond which a measured full movement can't be a real one."""
+
+HUB_CLOCK_TOLERANCE = 2.0
+"""Seconds the hub's clock may be off from ours and still be made use of."""
+
+PRESET_START_WINDOW = 15.0
+"""Seconds within which a movement must begin to be put down to a preset."""
 
 CONF_OPEN_CURVE = "open_curve"
 CONF_CLOSE_CURVE = "close_curve"
@@ -63,7 +80,13 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
         self._segment_is_opening: bool | None = None
         self._segment_start_position: float = 0
         self._segment_start_raw_position: int | None = None
-        self._pending_preset_cmd: int | None = None
+        self._segment_from_rest = False
+        self._segment_start_log: ActivityLogEntry | None = None
+        self._last_rest_at: float | None = None
+        self._last_rest_log: ActivityLogEntry | None = None
+        self._auth_failures = 0
+        self._pending_preset: tuple[int, float] | None = None
+        """The preset command last sent and when, until the door settles."""
         device_options = config_entry.options.get(CONF_DEVICES, {}).get(device_id, {})
         self.open_curve = CalibrationCurve.from_json(
             device_options.get(CONF_OPEN_CURVE)
@@ -78,18 +101,22 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
 
     async def open_door(self) -> None:
         """Open this device's garage door."""
+        self._pending_preset = None
         await self.client.open_door(self.device_id)
 
     async def close_door(self) -> None:
         """Close this device's garage door."""
+        self._pending_preset = None
         await self.client.close_door(self.device_id)
 
     async def stop_door(self) -> None:
         """Stop this device's garage door mid-travel."""
+        self._pending_preset = None
         await self.client.stop_door(self.device_id)
 
     async def set_open_percent(self, percent: int) -> None:
         """Move this device's door to an exact percent-open position."""
+        self._pending_preset = None
         await self.client.set_open_percent(self.device_id, percent)
 
     async def set_remote_control_lockout(self, enabled: bool) -> None:
@@ -122,9 +149,13 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
         try:
             status = await self._get_status_with_retry()
         except AuthenticationError as err:
+            self._auth_failures += 1
+            if self._auth_failures < MAX_AUTH_FAILURES:
+                raise UpdateFailed(str(err)) from err
             raise ConfigEntryAuthFailed from err
         except HubUnreachableError as err:
             raise UpdateFailed(str(err)) from err
+        self._auth_failures = 0
 
         if status.state == DoorState.MOVING:
             self._advance_position_estimate(status)
@@ -139,14 +170,16 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
             estimated = round(min(99, max(1, self._estimated_position)))
             status = replace(status, position=estimated)
         else:
-            self._maybe_auto_calibrate(status.position)
-            self._maybe_record_preset_position(status.position)
+            self._maybe_auto_calibrate(status)
+            self._maybe_record_preset_position(status)
             # Trust the hub's own reported position once it confirms it's at rest.
             self._estimated_position = status.position
             self._segment_started_at = None
             self._segment_is_opening = None
             self._segment_start_raw_position = None
             self._last_estimate_at = None
+            self._last_rest_at = time.monotonic()
+            self._last_rest_log = status.activity
 
         self.update_interval = (
             MOVING_UPDATE_INTERVAL
@@ -188,12 +221,23 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
         """
         now = time.monotonic()
         is_opening = status.rate > 0
+        if self._segment_started_at is None and self._last_rest_at is None:
+            # Already moving on the very first poll: the hub's own value, the
+            # position this movement started from, is the best there is.
+            self._estimated_position = status.position
 
         if self._segment_started_at is None or is_opening != self._segment_is_opening:
-            self._segment_started_at = now
+            self._segment_from_rest = (
+                self._segment_started_at is None and self._last_rest_at is not None
+            )
+            self._segment_started_at = now - self._start_lag(status.activity, now)
             self._segment_is_opening = is_opening
             self._segment_start_position = self._estimated_position
             self._segment_start_raw_position = status.position
+            self._segment_start_log = status.activity
+        elif self._segment_start_log == self._last_rest_log:
+            # The hub hadn't logged the movement yet when we first saw it.
+            self._segment_start_log = status.activity
 
         curve = self.open_curve if is_opening else self.close_curve
         reference = 0 if is_opening else 100
@@ -208,7 +252,53 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
         self._last_estimate_at = now
         self._last_rate = status.rate
 
-    def _maybe_auto_calibrate(self, end_position: int) -> None:
+    def _start_lag(self, activity: ActivityLogEntry | None, now: float) -> float:
+        """Return how many seconds ago the movement just noticed really began.
+
+        A door set off by a remote or the vendor app is only noticed on the next
+        poll, up to a full interval late, but the hub logs when it began. Only a
+        time between the last poll at rest and now is believed - anything else
+        is an old entry, or a hub clock that disagrees with ours.
+        """
+        if (
+            not self._segment_from_rest
+            or self._last_rest_at is None
+            or activity is None
+            or activity == self._last_rest_log
+        ):
+            return 0.0
+        lag = time.time() - activity.logged_at / 1000
+        longest = now - self._last_rest_at
+        if not -HUB_CLOCK_TOLERANCE <= lag <= longest + HUB_CLOCK_TOLERANCE:
+            return 0.0
+        return min(max(lag, 0.0), longest)
+
+    def _measured_travel_time(self, status: HubStatus) -> float | None:
+        """Return how long the movement that just ended took, None if unclear.
+
+        The hub logs both the start and the end of a movement on its own clock,
+        which is exact. Without those entries, our own poll times will do only
+        if the poll before the movement was recent enough to pin its start.
+        """
+        started, ended = self._segment_start_log, status.activity
+        if started is not None and ended is not None:
+            if (
+                started == self._last_rest_log
+                or ended.log_id == started.log_id
+                or ended.logged_at <= started.logged_at
+            ):
+                return None
+            total_time = (ended.logged_at - started.logged_at) / 1000
+        else:
+            if self._segment_started_at is None or self._last_rest_at is None:
+                return None
+            unseen = self._segment_started_at - self._last_rest_at
+            if unseen > MOVING_UPDATE_INTERVAL.total_seconds() * 2:
+                return None
+            total_time = time.monotonic() - self._segment_started_at
+        return total_time if 0 < total_time <= MAX_TRAVEL_TIME else None
+
+    def _maybe_auto_calibrate(self, status: HubStatus) -> None:
         """Passively (re)build a curve from an ordinary full-range movement.
 
         Every normal full open or full close during regular use gives us a
@@ -216,20 +306,26 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
         calibration.py) - so this keeps the curve current automatically,
         self-correcting for drift (wear, temperature) over time. Only
         applies to a clean single-direction segment that started at a true
-        extreme and ended at the other one; a mid-travel reversal already
-        resets segment tracking to a non-extreme start position, so it's
-        naturally excluded here too.
+        extreme and ended at the other one. A segment that began by reversing
+        mid-travel is left out by `_segment_from_rest`: its start position is
+        our own estimate, which can read as an extreme the door never reached.
         """
         if self._segment_started_at is None or self._segment_is_opening is None:
             return
-        if self._segment_start_position not in (0, 100):
+        if not self._segment_from_rest or self._segment_start_position not in (0, 100):
             return
         expected_end = 100 if self._segment_is_opening else 0
-        if end_position != expected_end:
+        if self._segment_start_position == expected_end:
+            return
+        if status.position != expected_end:
             return
 
-        total_time = time.monotonic() - self._segment_started_at
-        curve = build_curve(int(self._segment_start_position), end_position, total_time)
+        total_time = self._measured_travel_time(status)
+        if total_time is None:
+            return
+        curve = build_curve(
+            int(self._segment_start_position), status.position, total_time
+        )
         if self._segment_is_opening:
             self.open_curve = curve
         else:
@@ -240,19 +336,26 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
             close_curve=self.close_curve.to_json() if self.close_curve else None,
         )
 
-    def _maybe_record_preset_position(self, end_position: int) -> None:
+    def _maybe_record_preset_position(self, status: HubStatus) -> None:
         """Remember where the door settled after a preset (e.g. Pet) was used.
 
         A preset's target position is configured in the vendor app and isn't
         included in the hub's own aux listing, so the only way to know it is
-        to trigger the preset and see where the door ends up. Only reliable
-        if nothing else redirects the door before it settles - acceptable
-        since presets are a one-shot, uninterrupted action in normal use.
+        to trigger the preset and see where the door ends up. Counts only once
+        the door has been seen moving, or it could be the position the door is
+        about to leave, and only if no other command of ours redirected it.
         """
-        if self._pending_preset_cmd is None:
+        if (
+            self._pending_preset is None
+            or self._segment_started_at is None
+            or status.state == DoorState.UNKNOWN
+        ):
             return
-        self._preset_positions[self._pending_preset_cmd] = end_position
-        self._pending_preset_cmd = None
+        command, sent_at = self._pending_preset
+        self._pending_preset = None
+        if self._segment_started_at - sent_at > PRESET_START_WINDOW:
+            return
+        self._preset_positions[command] = status.position
         self._update_device_options(
             preset_positions={
                 str(cmd): position for cmd, position in self._preset_positions.items()
@@ -264,14 +367,8 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
         return self._preset_positions.get(cmd)
 
     async def async_activate_preset(self, cmd: int) -> None:
-        """Trigger a hub preset (e.g. a position preset) and refresh status.
-
-        Relies on the immediate refresh already seeing the door as MOVING
-        (confirmed live: the hub reports a nonzero rate as soon as
-        send_command returns) - otherwise this poll would record the
-        pre-move position as the preset's target instead of waiting for it
-        to settle.
-        """
+        """Trigger a hub preset (e.g. a position preset) and refresh status."""
+        self._pending_preset = None
         await self.send_command(cmd)
-        self._pending_preset_cmd = cmd
+        self._pending_preset = (cmd, time.monotonic())
         await self.async_request_refresh()

@@ -1,11 +1,16 @@
 """Test the B&D Garage coordinator's adaptive poll interval."""
 
+from datetime import timedelta
+import time
 from unittest.mock import AsyncMock, patch
 
-from bnd_garage_client.errors import HubUnreachableError
+from bnd_garage_client import ActivityLogEntry
+from bnd_garage_client.errors import AuthenticationError, HubUnreachableError
 from bnd_garage_client.models import DoorState, HubStatus
+from freezegun.api import FrozenDateTimeFactory
 import pytest
 
+from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
@@ -13,6 +18,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.bnd_garage.calibration import CalibrationCurve
 from custom_components.bnd_garage.coordinator import (
+    MAX_AUTH_FAILURES,
     MOVING_UPDATE_INTERVAL,
     UPDATE_INTERVAL,
 )
@@ -595,3 +601,230 @@ async def test_auto_calibrate_skips_movement_stopped_short_of_extreme(
 
     assert await hass.config_entries.async_unload(mock_config_entry.entry_id)
     await hass.async_block_till_done()
+
+
+async def test_one_rejected_poll_does_not_ask_to_pair_again(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """Test a hub that turns a poll away once is simply asked again."""
+    await setup_integration(hass, mock_config_entry, [])
+    coordinator = mock_config_entry.runtime_data[0]
+
+    mock_client.get_status.side_effect = AuthenticationError("rejected")
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
+    assert not hass.config_entries.flow.async_progress()
+
+    mock_client.get_status.side_effect = None
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is True
+
+    # The count starts over once the hub has answered.
+    mock_client.get_status.side_effect = AuthenticationError("rejected")
+    for _ in range(MAX_AUTH_FAILURES - 1):
+        await coordinator.async_refresh()
+    assert not hass.config_entries.flow.async_progress()
+
+
+async def test_repeated_rejection_asks_to_pair_again(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """Test credentials the hub keeps rejecting do start re-pairing."""
+    await setup_integration(hass, mock_config_entry, [])
+    coordinator = mock_config_entry.runtime_data[0]
+
+    mock_client.get_status.side_effect = AuthenticationError("rejected")
+    for _ in range(MAX_AUTH_FAILURES):
+        await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    (flow,) = hass.config_entries.flow.async_progress()
+    assert flow["context"]["source"] == SOURCE_REAUTH
+
+
+def _log(text: str, log_id: int, at: float) -> ActivityLogEntry:
+    """Build a hub log entry written at the given Unix time."""
+    return ActivityLogEntry(text=text, log_id=log_id, logged_at=int(at * 1000), alert=0)
+
+
+CLOSED = HubStatus(state=DoorState.CLOSED, position=0, rate=0)
+
+
+async def test_calibration_uses_the_hubs_own_times(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a door opened by a remote is timed right though noticed 8 seconds late."""
+    start = time.time()
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.CLOSED,
+        position=0,
+        rate=0,
+        activity=_log("Closed by remote", 1, start - 600),
+    )
+    await setup_integration(hass, mock_config_entry, [])
+    coordinator = mock_config_entry.runtime_data[0]
+
+    freezer.tick(timedelta(seconds=10))
+    began = start + 2
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.MOVING,
+        position=0,
+        rate=7,
+        activity=_log("Opening by remote", 2, began),
+    )
+    await coordinator.async_refresh()
+
+    freezer.tick(timedelta(seconds=8))
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.OPEN,
+        position=100,
+        rate=0,
+        activity=_log("Open by remote", 3, began + 14.6),
+    )
+    await coordinator.async_refresh()
+
+    assert coordinator.open_curve is not None
+    assert coordinator.open_curve.points[-1] == (14.6, 100)
+
+
+@pytest.mark.parametrize(
+    ("began", "expected"),
+    [
+        pytest.param(4, 50, id="between-polls"),
+        pytest.param(-1, 90, id="hub-clock-a-second-behind"),
+        pytest.param(10, 1, id="hub-clock-a-second-ahead"),
+    ],
+)
+async def test_estimate_starts_when_the_hub_says_the_door_did(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    began: int,
+    expected: int,
+) -> None:
+    """Test the position shown doesn't lag by the time it took to notice."""
+    start = time.time()
+    mock_client.get_status.return_value = CLOSED
+    await setup_integration(hass, mock_config_entry, [])
+    coordinator = mock_config_entry.runtime_data[0]
+    coordinator.open_curve = CalibrationCurve(points=((0.0, 0), (10.0, 100)))
+
+    freezer.tick(timedelta(seconds=9))
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.MOVING,
+        position=0,
+        rate=7,
+        activity=_log("Opening by remote", 2, start + began),
+    )
+    await coordinator.async_refresh()
+    assert coordinator.data.position == expected
+
+
+@pytest.mark.parametrize("skew", [3600, -3600])
+async def test_hub_clock_that_disagrees_is_not_believed(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+    skew: int,
+) -> None:
+    """Test a wrong hub clock can't put the door at the end of its travel."""
+    start = time.time()
+    mock_client.get_status.return_value = CLOSED
+    await setup_integration(hass, mock_config_entry, [])
+    coordinator = mock_config_entry.runtime_data[0]
+    coordinator.open_curve = CalibrationCurve(points=((0.0, 0), (10.0, 100)))
+
+    freezer.tick(timedelta(seconds=9))
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.MOVING,
+        position=0,
+        rate=7,
+        activity=_log("Opening by remote", 2, start + 4 + skew),
+    )
+    await coordinator.async_refresh()
+    assert coordinator.data.position == 1
+
+
+async def test_calibration_skipped_when_the_start_was_missed(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a hub without a log isn't timed from a movement noticed late."""
+    mock_client.get_status.return_value = CLOSED
+    await setup_integration(hass, mock_config_entry, [])
+    coordinator = mock_config_entry.runtime_data[0]
+
+    freezer.tick(timedelta(seconds=10))
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.MOVING, position=0, rate=7
+    )
+    await coordinator.async_refresh()
+    freezer.tick(timedelta(seconds=4))
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.OPEN, position=100, rate=0
+    )
+    await coordinator.async_refresh()
+
+    assert coordinator.open_curve is None
+
+
+async def test_calibration_skips_a_door_that_reversed(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a close that backs up isn't learnt as a very quick full open.
+
+    The close estimate reaches 0 before the door does, so the way back up looked
+    like a full opening from the floor.
+    """
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.OPEN, position=100, rate=0
+    )
+    await setup_integration(hass, mock_config_entry, [])
+    coordinator = mock_config_entry.runtime_data[0]
+    coordinator.close_curve = CalibrationCurve(points=((0.0, 100), (8.0, 0)))
+
+    closing = HubStatus(state=DoorState.MOVING, position=100, rate=-5)
+    mock_client.get_status.return_value = closing
+    await coordinator.async_refresh()
+    freezer.tick(timedelta(seconds=9))
+    await coordinator.async_refresh()
+
+    freezer.tick(timedelta(seconds=1))
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.MOVING, position=50, rate=7
+    )
+    await coordinator.async_refresh()
+    freezer.tick(timedelta(seconds=8))
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.OPEN, position=100, rate=0
+    )
+    await coordinator.async_refresh()
+
+    assert coordinator.open_curve is None
+
+
+async def test_door_already_closing_at_startup_is_not_shown_as_nearly_closed(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """Test a restart mid-movement starts from where the door set off."""
+    mock_client.get_status.return_value = HubStatus(
+        state=DoorState.MOVING, position=100, rate=-5
+    )
+    await setup_integration(hass, mock_config_entry, [])
+    assert mock_config_entry.runtime_data[0].data.position == 99

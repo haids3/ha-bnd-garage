@@ -1,10 +1,12 @@
 """Test the B&D Garage preset button entities."""
 
+from datetime import timedelta
 from unittest.mock import AsyncMock
 
 from bnd_garage_client import PresetAction
 from bnd_garage_client.errors import HubUnreachableError
 from bnd_garage_client.models import DoorState, HubStatus
+from freezegun.api import FrozenDateTimeFactory
 import pytest
 
 from homeassistant.const import ATTR_ENTITY_ID, Platform
@@ -201,3 +203,78 @@ async def test_last_position_recorded_after_preset_settles(
     assert mock_config_entry.options["devices"][TEST_DEVICE_ID][
         CONF_PRESET_POSITIONS
     ] == {"5": 16}
+
+
+async def _press_pet(hass: HomeAssistant) -> None:
+    """Press the Pet preset button."""
+    await hass.services.async_call(
+        "button", "press", {ATTR_ENTITY_ID: PET_ENTITY_ID}, blocking=True
+    )
+
+
+def _status(state: DoorState, position: int, rate: float = 0) -> HubStatus:
+    """Build a status of a door that has the Pet preset."""
+    return HubStatus(
+        state=state,
+        position=position,
+        rate=rate,
+        presets=(PresetAction(command=5, label="Pet"),),
+    )
+
+
+async def test_position_before_the_door_moves_is_not_learnt(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """Test a door slow to start doesn't leave its old position as the preset's."""
+    mock_client.get_status.return_value = _status(DoorState.CLOSED, 0)
+    await setup_integration(hass, mock_config_entry, [Platform.BUTTON])
+    coordinator = mock_config_entry.runtime_data[0]
+
+    await _press_pet(hass)
+    assert coordinator.preset_position(5) is None
+
+    mock_client.get_status.return_value = _status(DoorState.MOVING, 0, 7)
+    await coordinator.async_refresh()
+    mock_client.get_status.return_value = _status(DoorState.PARTIAL, 16)
+    await coordinator.async_refresh()
+    assert coordinator.preset_position(5) == 16
+
+
+async def test_position_after_another_command_is_not_learnt(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """Test opening the door during a preset doesn't redefine the preset."""
+    mock_client.get_status.return_value = _status(DoorState.CLOSED, 0)
+    await setup_integration(hass, mock_config_entry, [Platform.BUTTON])
+    coordinator = mock_config_entry.runtime_data[0]
+
+    mock_client.get_status.return_value = _status(DoorState.MOVING, 0, 7)
+    await _press_pet(hass)
+    await coordinator.open_door()
+    mock_client.get_status.return_value = _status(DoorState.OPEN, 100)
+    await coordinator.async_refresh()
+    assert coordinator.preset_position(5) is None
+
+
+async def test_much_later_movement_is_not_put_down_to_the_preset(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a preset that moved nothing isn't matched to a later opening."""
+    mock_client.get_status.return_value = _status(DoorState.PARTIAL, 16)
+    await setup_integration(hass, mock_config_entry, [Platform.BUTTON])
+    coordinator = mock_config_entry.runtime_data[0]
+    await _press_pet(hass)
+
+    freezer.tick(timedelta(minutes=5))
+    mock_client.get_status.return_value = _status(DoorState.MOVING, 16, 7)
+    await coordinator.async_refresh()
+    mock_client.get_status.return_value = _status(DoorState.OPEN, 100)
+    await coordinator.async_refresh()
+    assert coordinator.preset_position(5) is None

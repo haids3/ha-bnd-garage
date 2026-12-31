@@ -2,15 +2,8 @@
 
 from typing import Any, override
 
-from bnd_garage_client.errors import (
-    AuthenticationError,
-    HubCommandError,
-    HubUnreachableError,
-)
-
 from homeassistant.components.light import ColorMode, LightEntity
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import BndGarageConfigEntry
@@ -57,11 +50,8 @@ class BndGarageLight(BndGarageEntity, LightEntity):
         await self._async_set_state(want_on=False)
 
     async def _async_set_state(self, *, want_on: bool) -> None:
-        light = self.coordinator.data.light
-        if light is None or light.is_on == want_on:
-            return
-        try:
-            await self.coordinator.send_command(light.command)
-        except (HubCommandError, AuthenticationError, HubUnreachableError) as err:
-            raise HomeAssistantError(str(err)) from err
-        await self.coordinator.async_request_refresh()
+        await self._async_set_toggle(
+            lambda status: status.light,
+            want_on,
+            lambda light: self.coordinator.send_command(light.command),
+        )

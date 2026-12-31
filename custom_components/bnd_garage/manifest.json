@@ -11,5 +11,5 @@
   "requirements": [
     "bnd-garage-client@git+https://github.com/haids3/bnd-garage-client.git@ee4585a"
   ],
-  "version": "0.1.0"
+  "version": "0.1.1"
 }

@@ -19,6 +19,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.bnd_garage.calibration import CalibrationCurve
 from custom_components.bnd_garage.coordinator import (
     MAX_AUTH_FAILURES,
+    MIN_AUTH_FAILURE_TIME,
     MOVING_UPDATE_INTERVAL,
     UPDATE_INTERVAL,
 )
@@ -603,35 +604,39 @@ async def test_auto_calibrate_skips_movement_stopped_short_of_extreme(
     await hass.async_block_till_done()
 
 
-async def test_one_rejected_poll_does_not_ask_to_pair_again(
+async def test_passing_rejection_does_not_ask_to_pair_again(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
     mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
-    """Test a hub that turns a poll away once is simply asked again."""
+    """Test a hub that turns polls away for a moment is simply asked again."""
     await setup_integration(hass, mock_config_entry, [])
     coordinator = mock_config_entry.runtime_data[0]
 
     mock_client.get_status.side_effect = AuthenticationError("rejected")
-    await coordinator.async_refresh()
+    for _ in range(MAX_AUTH_FAILURES):
+        await coordinator.async_refresh()
     assert coordinator.last_update_success is False
     assert not hass.config_entries.flow.async_progress()
 
+    freezer.tick(MIN_AUTH_FAILURE_TIME)
     mock_client.get_status.side_effect = None
     await coordinator.async_refresh()
     assert coordinator.last_update_success is True
 
     # The count starts over once the hub has answered.
     mock_client.get_status.side_effect = AuthenticationError("rejected")
-    for _ in range(MAX_AUTH_FAILURES - 1):
+    for _ in range(MAX_AUTH_FAILURES):
         await coordinator.async_refresh()
     assert not hass.config_entries.flow.async_progress()
 
 
-async def test_repeated_rejection_asks_to_pair_again(
+async def test_lasting_rejection_asks_to_pair_again(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,
     mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
     """Test credentials the hub keeps rejecting do start re-pairing."""
     await setup_integration(hass, mock_config_entry, [])
@@ -640,6 +645,7 @@ async def test_repeated_rejection_asks_to_pair_again(
     mock_client.get_status.side_effect = AuthenticationError("rejected")
     for _ in range(MAX_AUTH_FAILURES):
         await coordinator.async_refresh()
+        freezer.tick(MIN_AUTH_FAILURE_TIME / 2)
     await hass.async_block_till_done()
 
     (flow,) = hass.config_entries.flow.async_progress()

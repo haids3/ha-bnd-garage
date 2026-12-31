@@ -1,6 +1,6 @@
 """DataUpdateCoordinator for the B&D Garage integration."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 import logging
 import time
@@ -14,6 +14,7 @@ from homeassistant.const import CONF_DEVICES
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util.hass_dict import HassKey
 
 from .calibration import CalibrationCurve, build_curve
 from .const import DOMAIN
@@ -24,11 +25,13 @@ UPDATE_INTERVAL = timedelta(seconds=10)
 MOVING_UPDATE_INTERVAL = timedelta(seconds=2)
 
 MAX_AUTH_FAILURES = 3
-"""Rejected polls in a row before asking the user to pair again.
+MIN_AUTH_FAILURE_TIME = timedelta(minutes=5)
+"""How many polls in a row must be rejected, and for how long, before asking the
+user to pair again.
 
 Asking stops the polling for good, and pairing again takes a new activation
-code from the vendor app - too much to demand over a hub that turns one poll
-away, e.g. while it is starting up.
+code from the vendor app - too much to demand over a hub that turns polls away
+for a moment, e.g. while it starts up and hasn't got its clock right yet.
 """
 
 MAX_TRAVEL_TIME = 60.0
@@ -43,6 +46,20 @@ PRESET_START_WINDOW = 15.0
 CONF_OPEN_CURVE = "open_curve"
 CONF_CLOSE_CURVE = "close_curve"
 CONF_PRESET_POSITIONS = "preset_positions"
+
+
+@dataclass
+class RejectedPolls:
+    """Polls of one hub rejected since the last one it answered."""
+
+    count: int
+    since: float
+    """When the first of them was, on the monotonic clock."""
+
+
+REJECTED_POLLS: HassKey[dict[str, RejectedPolls]] = HassKey(f"{DOMAIN}_rejected_polls")
+"""By config entry ID. Kept outside the coordinator, because every retry of a
+failed setup makes a new one, which would start counting again from 0."""
 
 type BndGarageConfigEntry = ConfigEntry[list[BndGarageDataUpdateCoordinator]]
 
@@ -84,7 +101,6 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
         self._segment_start_log: ActivityLogEntry | None = None
         self._last_rest_at: float | None = None
         self._last_rest_log: ActivityLogEntry | None = None
-        self._auth_failures = 0
         self._pending_preset: tuple[int, float] | None = None
         """The preset command last sent and when, until the door settles."""
         device_options = config_entry.options.get(CONF_DEVICES, {}).get(device_id, {})
@@ -149,13 +165,12 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
         try:
             status = await self._get_status_with_retry()
         except AuthenticationError as err:
-            self._auth_failures += 1
-            if self._auth_failures < MAX_AUTH_FAILURES:
-                raise UpdateFailed(str(err)) from err
-            raise ConfigEntryAuthFailed from err
+            if self._is_pairing_lost():
+                raise ConfigEntryAuthFailed from err
+            raise UpdateFailed(str(err)) from err
         except HubUnreachableError as err:
             raise UpdateFailed(str(err)) from err
-        self._auth_failures = 0
+        self._rejected_polls.pop(self.config_entry.entry_id, None)
 
         if status.state == DoorState.MOVING:
             self._advance_position_estimate(status)
@@ -187,6 +202,25 @@ class BndGarageDataUpdateCoordinator(DataUpdateCoordinator[HubStatus]):
             else UPDATE_INTERVAL
         )
         return status
+
+    @property
+    def _rejected_polls(self) -> dict[str, RejectedPolls]:
+        return self.hass.data.setdefault(REJECTED_POLLS, {})
+
+    def _is_pairing_lost(self) -> bool:
+        """Count a rejected poll, and return if it is time to pair again."""
+        entry_id = self.config_entry.entry_id
+        now = time.monotonic()
+        rejected = self._rejected_polls.setdefault(entry_id, RejectedPolls(0, now))
+        rejected.count += 1
+        if (
+            rejected.count < MAX_AUTH_FAILURES
+            or now - rejected.since < MIN_AUTH_FAILURE_TIME.total_seconds()
+        ):
+            return False
+        # The next pairing starts with a clean slate.
+        del self._rejected_polls[entry_id]
+        return True
 
     async def _get_status_with_retry(self) -> HubStatus:
         """Fetch status, retrying once on a transient timeout/connection error.

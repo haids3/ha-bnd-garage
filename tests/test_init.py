@@ -1,12 +1,14 @@
 """Test the B&D Garage integration setup."""
 
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 from bnd_garage_client.errors import AuthenticationError, HubUnreachableError
 from bnd_garage_client.models import DoorState, HubInfo, HubStatus
+from freezegun.api import FrozenDateTimeFactory
 import pytest
 
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.const import CONF_HOST, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -449,3 +451,53 @@ async def test_removed_door_does_not_hold_up_the_others(
         async_fire_time_changed(hass, dt_util.utcnow() + _DEVICE_DISCOVERY_INTERVAL)
         await hass.async_block_till_done()
         assert len(mock_config_entry.runtime_data) == 2
+
+
+async def test_setup_asks_to_pair_again_when_the_pairing_is_lost(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test setup doesn't retry forever on a hub that connects but rejects polls."""
+    mock_client.get_status.side_effect = AuthenticationError("rejected")
+    await setup_integration(hass, mock_config_entry, [])
+
+    waited = timedelta()
+    step = timedelta(seconds=30)
+    while mock_config_entry.state is ConfigEntryState.SETUP_RETRY:
+        assert not hass.config_entries.flow.async_progress()
+        assert waited < timedelta(minutes=10)
+        waited += step
+        freezer.tick(step)
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+
+    assert waited >= timedelta(minutes=5)
+    assert mock_config_entry.state is ConfigEntryState.SETUP_ERROR
+    (flow,) = hass.config_entries.flow.async_progress()
+    assert flow["context"]["source"] == SOURCE_REAUTH
+
+
+async def test_setup_recovers_when_the_hub_accepts_the_pairing_again(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Test a hub that rejects polls while starting up is still set up."""
+    mock_client.get_status.side_effect = AuthenticationError("rejected")
+    await setup_integration(hass, mock_config_entry, [])
+    for _ in range(4):
+        freezer.tick(timedelta(seconds=30))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+    assert mock_config_entry.state is ConfigEntryState.SETUP_RETRY
+
+    mock_client.get_status.side_effect = None
+    with patch("custom_components.bnd_garage._PLATFORMS", []):
+        freezer.tick(timedelta(minutes=2))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+    assert mock_config_entry.state is ConfigEntryState.LOADED
+    assert not hass.config_entries.flow.async_progress()
